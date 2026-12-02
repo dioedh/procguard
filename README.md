@@ -31,7 +31,7 @@ Magisk / KernelSU 模块：找出手机上**任何**把 CPU 长期占满的进�
 
 ## 安装
 
-1. 打包成 zip 后用 Magisk / KernelSU 安装（仓库内 `mod/` 为模块源码）。
+1. 仓库根目录即模块内容，把根目录打包成 zip（内含 `module.prop`、`customize.sh` 等）后用 Magisk / KernelSU 安装。
 2. 重启手机，模块自动常驻，无需手动配置。
 3. 打开终端查看：`su -c /data/adb/modules/procguard/bin/pgctl.sh status`
 
