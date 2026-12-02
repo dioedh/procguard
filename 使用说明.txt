@@ -1,0 +1,50 @@
+进程守护 ProcGuard v0.1.1 使用说明
+==================================
+
+一句话：手机上任何一个进程长时间把 CPU 占满（不管是失控脚本、原生守护还是某个 App），它都会发现并分级处理；系统进程只记录不动手。
+
+一、它凭什么判定"异常"
+1. 每 5 秒采一次 /proc/[pid]/stat 的 utime+stime 差分，算出单核占用百分比。
+2. 连续 2 个窗口 ≥80% 才算命中，编译、解压这类短时峰值不会误判。
+3. 不依赖任何"可疑名单"，新出现的陌生进程一样能抓。
+
+二、按类别分级处置（关键）
+1. 内核线程 / 系统进程（exe 在 /system、/vendor、/apex 等，或内核线程）——只写日志，永不处置。
+2. 厂商常驻（oplus、coloros、qti、perfd、thermal 等）——只降优先级，不冻结，避免相机、指纹、通话掉功能。
+3. 应用进程（uid ≥ 10000）——直接终止，系统会自己按需重启，这是最安全的一档；同一进程每小时最多 3 次，10 分钟内终止超过 8 次自动转"观察模式"10 分钟。
+4. 原生守护 / 失控脚本（PPID=1、跑在 /data 下，例如 dnsmasq、超时卡死的 nc）——第一档降优先级 + background cpuset，第二档 SIGSTOP 暂停（可逆，等同冻结语义），900 秒后自动 SIGCONT 复查，反复触发才在日志里标注"反复触发"，由你决定是否终止。
+
+三、硬白名单（永不触碰）
+init、kthreadd、zygote、zygote64、system_server、surfaceflinger、audioserver、mediaserver、netd、vold、logd、kswapd0、magiskd、ksud、apd，以及 pid ≤ 1、自身与父进程。
+
+四、装完怎么用
+1. 用 Magisk / KernelSU 安装本 zip，重启手机。
+2. 无需手动配置，默认就是"开启 + 实际处置"。
+3. 想看它抓到了什么：pgctl.sh status 或直接看日志。
+
+五、常用命令（root shell）
+  /data/adb/modules/procguard/bin/pgctl.sh status      状态 + 最近日志
+  /data/adb/modules/procguard/bin/pgctl.sh top 20      当前 CPU 占用前 20
+  /data/adb/modules/procguard/bin/pgctl.sh log 100     最近 100 行日志
+  /data/adb/modules/procguard/bin/pgctl.sh unfreeze    解冻全部
+  /data/adb/modules/procguard/bin/pgctl.sh dryrun on   只记录不处置（先观察一天再用）
+  /data/adb/modules/procguard/bin/pgctl.sh stop|start|restart
+
+六、配置
+  文件：/data/adb/procguard/config.conf，改完 restart 生效。
+  可调：采样间隔、阈值、命中窗口数、是否冻结、是否终止应用、终止次数上限、单轮处置上限、冻结复查时长、日志上限。
+
+七、文件位置
+  数据: /data/adb/procguard
+  日志: /data/adb/procguard/log/procguard.log（512KB，保留 2 份轮转）
+  状态: /data/adb/procguard/state（冻结列表、终止计数）
+  监控: /data/adb/procguard/run（心跳、pid）
+
+八、已知限制
+1. 实测 ColorOS 的 /dev/freezer 只进 FREEZING 不真正停机，因此第二档改用 SIGSTOP；被暂停的进程会保持暂停直到复查或手动解冻，不会退化成杀进程。
+2. 只按 CPU 判定，不处理"内存缓慢泄漏"这类低 CPU 问题（v0.2 计划）。
+3. 机身温度、耗电属于间接指标，本模块不做温度采样。
+
+九、卸载
+  在管理器里卸载即自动停进程、SIGCONT 恢复全部被暂停进程、删数据目录。
+  手动卸载前建议先执行一次 pgctl.sh unfreeze。
