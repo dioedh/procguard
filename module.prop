@@ -1,6 +1,6 @@
 id=procguard
 name=进程守护 ProcGuard
-version=v0.1.1
-versionCode=101
+version=v0.2.1
+versionCode=111
 author=Delete&
 description=全类别异常进程监控：只读采样 /proc，按类别分级处置——系统与内核进程只记录，厂商常驻只降优先级，应用空转可终止，原生守护与失控脚本先降权再 SIGSTOP 暂停（可逆）。不含 WebUI。

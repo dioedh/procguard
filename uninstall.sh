@@ -23,5 +23,13 @@ case "$mp" in ''|*[!0-9]*) mp="" ;; esac
 sleep 1
 [ -n "$mp" ] && kill -9 "$mp" 2>/dev/null
 
+# 守卫进程：不清掉会在数据目录删除后把 supervisor 重新拉起来
+gp=$(cat "$DATA/run/guard.pid" 2>/dev/null)
+case "$gp" in ''|*[!0-9]*) gp="" ;; esac
+if [ -n "$gp" ] && grep -q 'procguard/service.sh' "/proc/$gp/cmdline" 2>/dev/null; then
+  kill -9 "$gp" 2>/dev/null
+fi
+[ -n "$sp" ] && kill -9 "$sp" 2>/dev/null
+
 sleep 2
 rm -rf "$DATA"

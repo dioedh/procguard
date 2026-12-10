@@ -1,9 +1,9 @@
 #!/system/bin/sh
-# ProcGuard v0.1.0 —— 全类别异常进程监控
+# ProcGuard —— 全类别异常进程监控（版本见 module.prop）
 # 只读采样 /proc，按进程类别分级处置：
 #   内核/系统进程 -> 只记录；厂商常驻 -> 只降优先级；
 #   应用进程     -> 可终止（系统会自行重启，风险最低）；
-#   原生守护/脚本 -> 先降优先级，再 cgroup 冻结（可逆），反复才记录提示。
+#   原生守护/脚本 -> 先降优先级，再 SIGSTOP 暂停（可逆，超时自动恢复），反复才记录提示。
 # 自身带父进程存活校验与 TTL 自毁，断联不留孤儿。
 
 MODDIR=${0%/*}
@@ -25,6 +25,7 @@ ENABLE=1            # 总开关
 DO_RENICE=1         # 降优先级
 DO_FREEZE=1         # 允许冻结原生守护
 DO_KILL_APP=1       # 允许终止应用进程
+FG_EXEMPT_ADJ=300   # 前台/可见应用豁免线：oom_score_adj 低于此值一律不终止
 DRY_RUN=0           # 1 = 只记日志不动作
 KILL_CAP_HOUR=3     # 同一进程每小时最多终止次数
 MAX_ACTIONS=5       # 单轮最多处置数
@@ -33,6 +34,43 @@ LOG_MAX_KB=512
 LOG_KEEP=2
 
 [ -f "$CONF" ] && . "$CONF"
+
+# ---------------- 配置兜底 ----------------
+# 配置写坏（写成 abc、80%、负数、空值）时回落默认并夹到合法区间，
+# 否则 sleep 会立即返回导致监控空转烧 CPU，算术比较会每轮报错。
+num_or(){
+  case "$1" in
+    ''|*[!0-9]*)
+      case "$1" in
+        -*) t=${1#-}; case "$t" in ''|*[!0-9]*) echo "$2"; return;; esac;;
+        *) echo "$2"; return;;
+      esac;;
+  esac
+  echo "$1"
+}
+
+san(){
+  v=$(num_or "$1" "$2")
+  [ "$v" = "$2" ] && [ "$1" != "$2" ] && : > "$RUN/.cfgbad" 2>/dev/null
+  [ "$v" -lt "$3" ] && v=$3
+  [ "$v" -gt "$4" ] && v=$4
+  echo "$v"
+}
+
+INTERVAL=$(san "$INTERVAL" 10 3 3600)
+HIT_WINDOWS=$(san "$HIT_WINDOWS" 2 1 60)
+CPU_PCT=$(san "$CPU_PCT" 80 1 400)
+ENABLE=$(san "$ENABLE" 1 0 1)
+DO_RENICE=$(san "$DO_RENICE" 1 0 1)
+DO_FREEZE=$(san "$DO_FREEZE" 1 0 1)
+DO_KILL_APP=$(san "$DO_KILL_APP" 1 0 1)
+FG_EXEMPT_ADJ=$(san "$FG_EXEMPT_ADJ" 300 -1000 1000)
+DRY_RUN=$(san "$DRY_RUN" 0 0 1)
+KILL_CAP_HOUR=$(san "$KILL_CAP_HOUR" 3 0 100)
+MAX_ACTIONS=$(san "$MAX_ACTIONS" 5 1 100)
+FREEZE_TTL=$(san "$FREEZE_TTL" 900 10 86400)
+LOG_MAX_KB=$(san "$LOG_MAX_KB" 512 16 1048576)
+LOG_KEEP=$(san "$LOG_KEEP" 2 1 9)
 
 HZ=$(getconf CLK_TCK 2>/dev/null)
 case "$HZ" in ''|*[!0-9]*) HZ=100;; esac
@@ -121,7 +159,7 @@ freeze_all_off(){
 
 kill_guard(){
   # 同一进程每小时终止次数上限
-  k_key="$STATE/kc.$(echo "$1" | tr -c 'A-Za-z0-9._-' '_')"
+  k_key="$STATE/kc.$(printf %s "$1" | tr -c 'A-Za-z0-9._-' '_')"
   n=0
   if [ -f "$k_key" ]; then
     while read -r t; do
@@ -146,8 +184,61 @@ kill_guard(){
   return 0
 }
 
+fg_pkg(){
+  # 当前前台应用包名；结果（含空结果）缓存 60 秒，避免频繁起 dumpsys
+  # 息屏时没有 topResumedActivity，需逐级回退，否则第二道闸门会静默失效
+  now=${NOW:-$(date +%s)}
+  if [ "$FG_PKG_AT" -gt 0 ] && [ $((now - FG_PKG_AT)) -lt 60 ]; then
+    echo "$FG_PKG"; return 0
+  fi
+  p=""
+  p=$(dumpsys activity activities 2>/dev/null | grep -m1 topResumedActivity | sed -n 's/.* u[0-9][0-9]* \([^/ ]*\)\/.*/\1/p')
+  [ -z "$p" ] && p=$(dumpsys activity activities 2>/dev/null | grep -m1 mResumedActivity | sed -n 's/.* u[0-9][0-9]* \([^/ ]*\)\/.*/\1/p')
+  [ -z "$p" ] && p=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | sed -n 's/.* u[0-9][0-9]* \([^/ ]*\)\/.*/\1/p')
+  [ -z "$p" ] && p=$(dumpsys window 2>/dev/null | grep -m1 mFocusedApp | sed -n 's/.* u[0-9][0-9]* \([^/ ]*\)\/.*/\1/p')
+  FG_PKG=$p; FG_PKG_AT=$now
+  echo "$p"
+}
+
+# 模块域判定：exe / cwd / 命令行任一指到 /data/adb/modules/ 即视为其它模块的进程
+is_module_proc(){
+  mp_pid=$1
+  for mp_f in exe cwd; do
+    mp_t=$(readlink "/proc/$mp_pid/$mp_f" 2>/dev/null)
+    case "$mp_t" in /data/adb/modules/*) return 0 ;; esac
+  done
+  mp_c=""
+  while IFS= read -r mp_l; do mp_c="$mp_c $mp_l"; done 2>/dev/null < "/proc/$mp_pid/cmdline"
+  case "$mp_c" in *"/data/adb/modules/"*) return 0 ;; esac
+  return 1
+}
+
+fg_record_once(){
+  # 放行日志限流：同一 pid 30 分钟只记一条，避免前台一直占用时刷屏
+  frf="$STATE/fgk.$1"
+  fl=0
+  [ -f "$frf" ] && fl=$(num "$(cat "$frf" 2>/dev/null)")
+  [ $((NOW - fl)) -lt 1800 ] && return 0
+  echo "$NOW" > "$frf"
+  log "RECORD pid=$1 comm=$2 cpu=${3}% class=app $4，放行不处置"
+}
+
 act(){
   a_pid=$1; a_cls=$2; a_comm=$3; a_pct=$4; a_stage=$5
+
+  # 模块域进程豁免：任何从 /data/adb/modules/* 跑起来的进程（其它模块的 sleep/tr/守护脚本）
+  # 一律只记录不动手，避免一个模块把另一个模块的服务冻死。
+  if is_module_proc "$a_pid"; then
+    mk="$STATE/modk.$a_pid"
+    last=0
+    [ -f "$mk" ] && last=$(num "$(cat "$mk" 2>/dev/null)")
+    if [ $((NOW - last)) -ge 3600 ]; then
+      log "RECORD pid=$a_pid comm=$a_comm cpu=${a_pct}% class=$a_cls 模块域进程(/data/adb/modules)，跳过处置"
+      echo "$NOW" > "$mk"
+    fi
+    return 0
+  fi
+
   case "$a_cls" in
     sys|kernel)
       mk="$STATE/notice.$a_pid"
@@ -173,6 +264,13 @@ act(){
       ;;
     app)
       [ "$DO_KILL_APP" -eq 1 ] || return 0
+      # —— 前台豁免第一道：oom_score_adj 说明进程正被用户看见/使用，绝不动手 ——
+      # 前台 0、可见 100、可感知 200；后台应用通常在 700-999，界线清晰
+      a_adj=$(num "$(cat "/proc/$a_pid/oom_score_adj" 2>/dev/null)")
+      if [ "$a_adj" -lt "$FG_EXEMPT_ADJ" ]; then
+        fg_record_once "$a_pid" "$a_comm" "$a_pct" "前台/可见应用(adj=$a_adj)"
+        return 0
+      fi
       # systemui / 桌面 / 输入法等被终止会直接影响使用感，只降权
       acl=""
       while IFS= read -r acl; do break; done 2>/dev/null < "/proc/$a_pid/cmdline"
@@ -183,9 +281,24 @@ act(){
           return 0
           ;;
       esac
+      # —— 前台豁免第二道：同一应用（UID 相同）的其它进程也不终止 ——
+      fpn=$(fg_pkg)
+      if [ -n "$fpn" ]; then
+        f_u=$(stat -c %u "/data/data/$fpn" 2>/dev/null)
+        case "$f_u" in
+          ''|*[!0-9]*) ;;
+          *)
+            c_u=$(stat -c %u "/proc/$a_pid" 2>/dev/null)
+            if [ "$c_u" = "$f_u" ]; then
+              fg_record_once "$a_pid" "$a_comm" "$a_pct" "属于前台应用($fpn)"
+              return 0
+            fi
+            ;;
+        esac
+      fi
       if kill_guard "$a_comm"; then
         kill -9 "$a_pid" 2>/dev/null
-        log "KILL pid=$a_pid comm=$a_comm cpu=${a_pct}% class=app 应用空转，系统会自行重启"
+        log "KILL pid=$a_pid comm=$a_comm cpu=${a_pct}% class=app adj=$a_adj 后台应用空转，系统会自行重启"
       else
         log "SKIP pid=$a_pid comm=$a_comm cpu=${a_pct}% class=app 已达每小时终止上限，本次不动"
       fi
@@ -220,6 +333,13 @@ frozen_ttl(){
     fp=$(num "$fp"); fe=$(num "$fe")
     [ "$fp" -le 1 ] && continue
     if ! kill -0 "$fp" 2>/dev/null; then continue; fi
+    # 冻结时间落在未来（系统时钟回拨/时间同步）时按超时处理，避免永久暂停
+    if [ "$fe" -gt $((NOW + 120)) ]; then
+      if unfreeze_pid "$fp"; then
+        log "UNFREEZE pid=$fp 原因=冻结时间异常(时钟回拨)，立即恢复"
+      fi
+      continue
+    fi
     if [ $((NOW - fe)) -ge "$FREEZE_TTL" ]; then
       if unfreeze_pid "$fp"; then
         log "UNFREEZE pid=$fp 原因=冻结超时复查(${FREEZE_TTL}s)"
@@ -232,9 +352,30 @@ frozen_ttl(){
   mv -f "$STATE/frozen.list.new" "$STATE/frozen.list"
 }
 
+# 清理已消失进程的采样基线：按存活判定，不受 pid 复用与时间阈值影响
+prune_samples(){
+  for pfs in "$SAMPLES"/*; do
+    [ -f "$pfs" ] || continue
+    psp=${pfs##*/}
+    case "$psp" in ''|*[!0-9]*) rm -f "$pfs"; continue;; esac
+    [ -e "/proc/$psp" ] || rm -f "$pfs"
+  done
+  # 放行日志限流文件同样按存活清理
+  for fgk in "$STATE"/fgk.*; do
+    [ -f "$fgk" ] || continue
+    fp2=${fgk##*/fgk.}
+    case "$fp2" in ''|*[!0-9]*) rm -f "$fgk"; continue;; esac
+    [ -e "/proc/$fp2" ] || rm -f "$fgk"
+  done
+}
+
 # ---------------- 单轮扫描 ----------------
 scan(){
   NOW=$(date +%s)
+  # 运行目录被清理/误删时自愈，否则采样无法落盘，检测会静默失效
+  [ -d "$RUN" ] || mkdir -p "$RUN" 2>/dev/null
+  [ -d "$STATE" ] || mkdir -p "$STATE" 2>/dev/null
+  [ -d "$SAMPLES" ] || mkdir -p "$SAMPLES" 2>/dev/null
   rot
   frozen_ttl
 
@@ -358,9 +499,9 @@ scan(){
   done
 
   SWEEPS=$((SWEEPS + 1))
-  if [ "$SWEEPS" -ge 12 ]; then
+  if [ "$SWEEPS" -ge 6 ]; then
     SWEEPS=0
-    find "$SAMPLES" -type f -mmin +60 -delete 2>/dev/null
+    prune_samples
   fi
   echo "$NOW" > "$RUN/mon.hb"
 }
@@ -369,6 +510,10 @@ scan(){
 run_loop(){
   echo $$ > "$RUN/mon.pid"
   log "START pid=$$ interval=${INTERVAL}s threshold=${CPU_PCT}% hz=$HZ"
+  if [ -f "$RUN/.cfgbad" ]; then
+    rm -f "$RUN/.cfgbad"
+    log "CFG 配置项存在非法值，已回落默认并夹到合法区间（interval=${INTERVAL}s threshold=${CPU_PCT}% hit=${HIT_WINDOWS} ttl=${FREEZE_TTL}s）"
+  fi
   while true; do
     [ -f "$RUN/stopped" ] && { log "STOP 收到停止标记"; break; }
     # 父进程存活校验：supervisor 消失即自毁，不留孤儿

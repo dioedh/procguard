@@ -20,13 +20,14 @@ chmod 0755 /data/adb/procguard /data/adb/procguard/run /data/adb/procguard/log /
 if [ ! -f /data/adb/procguard/config.conf ]; then
   cat > /data/adb/procguard/config.conf <<'EOF'
 # ProcGuard 配置（改完用 pgctl.sh restart 生效）
-INTERVAL=5
+INTERVAL=10
 HIT_WINDOWS=2
 CPU_PCT=80
 ENABLE=1
 DO_RENICE=1
 DO_FREEZE=1
 DO_KILL_APP=1
+FG_EXEMPT_ADJ=300
 DRY_RUN=0
 KILL_CAP_HOUR=3
 MAX_ACTIONS=5

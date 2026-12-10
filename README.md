@@ -2,16 +2,21 @@
 
 Magisk / KernelSU 模块：找出手机上**任何**把 CPU 长期占满的进程——失控脚本、卡死的原生守护、某个 App——然后按类别分级处置。系统进程只记录，永不动手。
 
+不含 WebUI，没有任何前端页面；全部通过命令行与配置文件操作。
+
 ## 为什么不是"自动杀进程"
 
-自动杀进程是最容易出事故的做法：杀错系统进程直接软重启，杀错状态残留一堆半死进程。这个模块的第二档是 `SIGSTOP` 暂停——进程原地停住、CPU 归零、随时 `SIGCONT` 恢复，和杀掉的差别是**可逆**。
+自动杀进程是最容易出事故的做法：杀错系统进程直接软重启，杀错状态残留一堆半死进程。
+
+这个模块的处置分档，最重的一档是 `SIGSTOP` 暂停——进程原地停住、CPU 归零、随时 `SIGCONT` 恢复，与"杀掉"的区别是**完全可逆**，超时还会自动解冻复查。
 
 ## 判定方式
 
-- 每 5 秒读一次 `/proc/[pid]/stat` 的 `utime+stime` 差分，除以真实经过时间得到单核占用百分比。
-- 连续 2 个采样窗口 ≥ 80% 才算命中，编译、解压这类短时峰值不会触发。
+- 每 `INTERVAL` 秒（默认 10 秒）读一次 `/proc/[pid]/stat` 的 `utime+stime` 差分，除以真实经过时间得到单核占用百分比。
+- 连续 `HIT_WINDOWS` 个窗口（默认 2）≥ `CPU_PCT`（默认 80%）才算命中，编译、解压这类短时峰值不会触发。
 - 不看"可疑名单"，新出现的陌生进程一样能抓。
 - 首次见到的进程只记基线，不把历史累计 CPU 时间当成瞬时占用。
+- pid 复用、进程重启导致计数回退时自动清状态，不会被误判成持续命中。
 
 ## 按类别分级处置
 
@@ -21,9 +26,20 @@ Magisk / KernelSU 模块：找出手机上**任何**把 CPU 长期占满的进�
 | 系统进程 | exe 在 `/system`、`/vendor`、`/apex` 等 | 只写日志 |
 | 厂商常驻 | 名字含 oplus/coloros/qti/perfd/thermal 等 | 只降优先级，不冻结 |
 | 应用进程 | uid ≥ 10000 | 可 `kill -9`，每小时 3 次上限，10 分钟 8 次转观察模式 |
-| 原生守护 / 失控脚本 | root 且跑在 `/data` 下的 sh、busybox 等 | 第一档降权 + background cpuset，第二档 `SIGSTOP`，900 秒后自动复查 |
+| 原生守护 / 失控脚本 | root 且跑在 `/data` 下的 sh、busybox 等 | 第一档降权 + background cpuset，第二档 `SIGSTOP`，超时后自动解冻复查 |
 
 `systemui`、桌面、输入法即使命中空转也只降权，不终止，避免界面重启。
+
+## 两类豁免
+
+**前台应用豁免**：正在被用户使用的应用绝不被杀。
+
+- 第一道：`oom_score_adj` 低于 `FG_EXEMPT_ADJ`（默认 300）一律放行，覆盖前台 0 / 可见 100 / 可感知 200。
+- 第二道：解析当前前台包名后，同 UID 的其它进程同样放行。
+- 前台包名走四级回退（`topResumedActivity` → `mResumedActivity` → `mCurrentFocus` → `mFocusedApp`），息屏时也不会解析成空；空结果缓存 60 秒。
+- 放行只记一条 `RECORD`，同一 pid 30 分钟限一条，不刷屏。
+
+**模块域豁免**：任何从 `/data/adb/modules/` 下跑起来的进程——别的模块的 `sleep`、`tr`、守护脚本——只记录、永不处置。避免一个模块把另一个模块的服务冻死。
 
 ## 硬白名单
 
@@ -31,9 +47,11 @@ Magisk / KernelSU 模块：找出手机上**任何**把 CPU 长期占满的进�
 
 ## 安装
 
-1. 仓库根目录即模块内容，把根目录打包成 zip（内含 `module.prop`、`customize.sh` 等）后用 Magisk / KernelSU 安装。
+1. 从 Releases 下载 `procguard-v*.zip`，用 Magisk / KernelSU 安装。
 2. 重启手机，模块自动常驻，无需手动配置。
-3. 打开终端查看：`su -c /data/adb/modules/procguard/bin/pgctl.sh status`
+3. 查看状态：`su -c /data/adb/modules/procguard/bin/pgctl.sh status`
+
+Magisk 里点模块的「操作」按钮同样会执行 `pgctl.sh status` 并显示结果。
 
 ## 命令
 
@@ -52,32 +70,49 @@ Magisk / KernelSU 模块：找出手机上**任何**把 CPU 长期占满的进�
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `INTERVAL` | 5 | 采样间隔（秒），调大省电但检出变慢 |
+| `INTERVAL` | 10 | 采样间隔（秒），调大省电但检出变慢，最小 3 |
 | `HIT_WINDOWS` | 2 | 连续命中窗口数 |
 | `CPU_PCT` | 80 | 命中阈值（单核百分比） |
 | `DO_RENICE` / `DO_FREEZE` / `DO_KILL_APP` | 1 | 各档处置开关 |
+| `FG_EXEMPT_ADJ` | 300 | 前台豁免线，`oom_score_adj` 低于它不终止 |
 | `DRY_RUN` | 0 | 1 = 只记录不处置 |
 | `KILL_CAP_HOUR` | 3 | 同一应用每小时终止上限 |
 | `MAX_ACTIONS` | 5 | 单轮最多处置数 |
-| `FREEZE_TTL` | 900 | 暂停多少秒后自动复查 |
+| `FREEZE_TTL` | 900 | 暂停多少秒后自动解冻复查 |
 | `LOG_MAX_KB` / `LOG_KEEP` | 512 / 2 | 日志上限与保留份数 |
+
+配置缺失会自动重建；写成 `abc`、`80%` 这类非法值时回落默认并夹到合法区间，同时在日志留一条 `CFG` 提示，不会导致监控空转。
 
 ## 可靠性
 
-- supervisor 单实例守护，监控进程被杀 10 秒内自动拉起，心跳写文件。
+- supervisor 单实例守护监控进程，心跳写文件；心跳超过 `INTERVAL*3+20` 秒未更新（被暂停/卡死）就杀掉重拉。
 - 监控进程校验父进程存活，supervisor 消失即自毁，不留孤儿。
-- 日志超限自动轮转，采样目录每小时清理死进程基线。
-- 卸载脚本先 `SIGCONT` 恢复所有被暂停进程，再删数据目录。
+- 反向守卫 `service.sh --guard` 独立于父进程，每 15 秒巡检 supervisor，失联或心跳超 60 秒即重新拉起；主控与守卫互相盯守。
+- 采样目录、运行目录被误删后自动重建，检测不会静默失效。
+- 冻结时间落在未来（时钟回拨）时按超时处理，立即解冻，不会永久暂停。
+- 日志按容量轮转；死进程的采样基线与限流文件按存活清理。
+- 卸载时先 `SIGCONT` 恢复所有被暂停进程，再停进程、删数据目录。
 
 ## 实测数据（一台 ColorOS 设备）
 
-- 一次全量扫描约 200ms，自身开销 ≈ 单核 2%（1000 个进程规模）。
-- 失控脚本：`RENICE` → 11 秒后 `STOP`，`STAT=T`、CPU 0%，`unfreeze` 后立即回到 `R`。
-- 非 root（uid 2000）进程只出 `RECORD`，`NI` 仍为 0、状态 `R`，未被触碰。
+- 一次全量扫描约 200ms，自身三进程合计开销 ≈ 单核 2%。
+- 失控脚本：`RENICE` → `STOP`（`STAT=T`、CPU 0%）→ 超时 `UNFREEZE` 自动回到 `R`。
+- 模块域靶子（cwd 在 `/data/adb/modules/` 下）全程 `R`、`NI=0`，同轮普通靶子被冻结，对照成立。
 - ColorOS 的 `/dev/freezer` 只进 `FREEZING` 不真正停机，故第二档改用 `SIGSTOP`。
+
+## 检测
+
+`tools/detect.ps1` 是随仓库提供的检测脚本（不进模块包），一次铺全静态、装机、运行态三层：
+
+```powershell
+.\tools\detect.ps1                # 一轮
+.\tools\detect.ps1 -Rounds 2      # 循环两轮
+.\tools\detect.ps1 -StaticOnly    # 只查本地与包，不碰设备
+```
 
 ## 已知限制
 
 - 只看 CPU，不处理内存缓慢泄漏。
 - 不采样温度与耗电。
 - 应用终止档需要真实 app uid 才能触发，测试环境无法伪造，仅做过代码路径审查。
+- 主控与守卫**同时**被强杀（整目录清理、批量 `pkill -9`）时无人可救，需重启手机。

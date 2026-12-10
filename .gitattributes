@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.prop text eol=lf
+使用说明.txt -text
+*.zip -text
