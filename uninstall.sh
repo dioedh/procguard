@@ -1,13 +1,19 @@
 #!/system/bin/sh
 # 卸载清理：停监控、解冻所有被冻结进程、删数据目录。不留残留。
 
-MODDIR=${0%/*}
 DATA=/data/adb/procguard
 
 # 先解冻，避免被冻结的进程在模块移除后一直挂着
 if [ -f "$DATA/state/frozen.list" ]; then
-  while read -r fp fe; do
+  while read -r fp fs fe; do
     case "$fp" in ''|*[!0-9]*) continue;; esac
+    # 只恢复"还是当初被冻结的那个进程"：pid 会被复用，盲发 CONT 会影响到无关进程
+    if [ -n "$fs" ] && [ "$fs" != "0" ]; then
+      stl=""
+      while IFS= read -r sl; do stl=$sl; done 2>/dev/null < "/proc/$fp/stat"
+      set -- ${stl##*\) }
+      [ "${20}" = "$fs" ] || continue
+    fi
     kill -CONT "$fp" 2>/dev/null
   done < "$DATA/state/frozen.list"
 fi

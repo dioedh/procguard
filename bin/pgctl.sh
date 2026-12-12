@@ -1,10 +1,10 @@
 #!/system/bin/sh
 # ProcGuard 控制台
 
-MODDIR=${0%/*}
+PG_ROOT=${0%/*}
 # 本脚本在 bin/ 下，模块根目录是其上一级
-case "$MODDIR" in */bin) MODDIR=${MODDIR%/bin};; esac
-BIN=$MODDIR/bin
+case "$PG_ROOT" in */bin) PG_ROOT=${PG_ROOT%/bin};; esac
+BIN=$PG_ROOT/bin
 DATA=/data/adb/procguard
 RUN=$DATA/run
 LOGD=$DATA/log
@@ -77,11 +77,11 @@ case "$1" in
     ;;
   start)
     rm -f "$RUN/stopped"
-    if [ ! -f "$MODDIR/service.sh" ]; then
+    if [ ! -f "$PG_ROOT/service.sh" ]; then
       echo "找不到 service.sh"
       exit 1
     fi
-    sh "$MODDIR/service.sh" >/dev/null 2>&1 &
+    sh "$PG_ROOT/service.sh" >/dev/null 2>&1 &
     i=0
     while [ "$i" -lt 12 ]; do
       sleep 0.5; i=$((i + 1))

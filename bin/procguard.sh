@@ -6,7 +6,6 @@
 #   原生守护/脚本 -> 先降优先级，再 SIGSTOP 暂停（可逆，超时自动恢复），反复才记录提示。
 # 自身带父进程存活校验与 TTL 自毁，断联不留孤儿。
 
-MODDIR=${0%/*}
 DATA=/data/adb/procguard
 RUN=$DATA/run
 LOGD=$DATA/log
@@ -83,6 +82,30 @@ log(){ echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOGF"; }
 
 num(){ case "$1" in ''|*[!0-9]*) echo 0;; *) echo "$1";; esac; }
 
+# 进程启动时刻（/proc/<pid>/stat 第 22 字段，单位 clock tick）。
+# pid 会被复用：冻结列表里只写 pid，到期 CONT 时可能打到同一个号的新进程上。
+# 记下启动时刻，解冻前比一次，对不上就不是当初那个进程，一律不动手。
+proc_start(){
+  ps_l=""
+  # 循环体必须用承接变量：proc 文件末行不带换行，read 最后会再跑一次并清空变量，
+  # 直接拿 read 的目标变量取值会得到空串（启动时刻被记成 0）。
+  while IFS= read -r ps_c; do ps_l=$ps_c; done 2>/dev/null < "/proc/$1/stat"
+  [ -n "$ps_l" ] || { echo 0; return; }
+  set -- ${ps_l##*\) }
+  echo "$(num "${20}")"
+}
+
+# 进程 UID（/proc/<pid>/status 的 Uid 行，第一个字段是真实 uid）
+proc_uid(){
+  pu_l=""
+  while IFS= read -r pu_l; do
+    case "$pu_l" in
+      Uid:*) set -- $pu_l; echo "$(num "$2")"; return;;
+    esac
+  done 2>/dev/null < "/proc/$1/status"
+  echo 99999
+}
+
 LAST_ROT=0
 SWEEPS=0
 rot(){
@@ -151,8 +174,14 @@ unfreeze_pid(){
 
 freeze_all_off(){
   [ -f "$STATE/frozen.list" ] || return 0
-  while read -r fp fe; do
-    [ -n "$fp" ] && unfreeze_pid "$fp" && log "UNFREEZE pid=$fp 原因=批量解冻"
+  while read -r fp fs fe; do
+    [ -n "$fp" ] || continue
+    # 同样防 pid 复用：号对得上、启动时刻对不上就不是当初冻结的那个进程
+    if [ -n "$fs" ] && [ "$fs" != "0" ] && [ "$(proc_start "$fp")" != "$fs" ]; then
+      log "UNFREEZE pid=$fp 原因=批量解冻但 pid 已复用，跳过"
+      continue
+    fi
+    unfreeze_pid "$fp" && log "UNFREEZE pid=$fp 原因=批量解冻"
   done < "$STATE/frozen.list"
   : > "$STATE/frozen.list"
 }
@@ -184,20 +213,19 @@ kill_guard(){
   return 0
 }
 
-fg_pkg(){
-  # 当前前台应用包名；结果（含空结果）缓存 60 秒，避免频繁起 dumpsys
-  # 息屏时没有 topResumedActivity，需逐级回退，否则第二道闸门会静默失效
-  now=${NOW:-$(date +%s)}
-  if [ "$FG_PKG_AT" -gt 0 ] && [ $((now - FG_PKG_AT)) -lt 60 ]; then
-    echo "$FG_PKG"; return 0
-  fi
-  p=""
-  p=$(dumpsys activity activities 2>/dev/null | grep -m1 topResumedActivity | sed -n 's/.* u[0-9][0-9]* \([^/ ]*\)\/.*/\1/p')
-  [ -z "$p" ] && p=$(dumpsys activity activities 2>/dev/null | grep -m1 mResumedActivity | sed -n 's/.* u[0-9][0-9]* \([^/ ]*\)\/.*/\1/p')
-  [ -z "$p" ] && p=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | sed -n 's/.* u[0-9][0-9]* \([^/ ]*\)\/.*/\1/p')
-  [ -z "$p" ] && p=$(dumpsys window 2>/dev/null | grep -m1 mFocusedApp | sed -n 's/.* u[0-9][0-9]* \([^/ ]*\)\/.*/\1/p')
-  FG_PKG=$p; FG_PKG_AT=$now
-  echo "$p"
+# 前台判定（豁免第二道）：候选进程的 UID 是否出现在 top-app cpuset 里。
+# 前台应用的进程都会被放进 /dev/cpuset/top-app，读一个文件、比几次 UID 就够，
+# 全程零 fork。之前用 dumpsys activity/window 四级回退取包名，单次可达数百毫秒：
+# 一旦触发就把整轮扫描拖慢，心跳跟着滞后，supervisor 会误判"心跳滞留"把 monitor 杀掉重拉。
+fg_uid_match(){
+  fu_uid=$1
+  case "$fu_uid" in ''|*[!0-9]*) return 1;; esac
+  [ -r /dev/cpuset/top-app/tasks ] || return 1
+  while read -r fu_p; do
+    case "$fu_p" in ''|*[!0-9]*) continue;; esac
+    [ "$(proc_uid "$fu_p")" = "$fu_uid" ] && return 0
+  done < /dev/cpuset/top-app/tasks
+  return 1
 }
 
 # 模块域判定：exe / cwd / 命令行任一指到 /data/adb/modules/ 即视为其它模块的进程
@@ -281,20 +309,10 @@ act(){
           return 0
           ;;
       esac
-      # —— 前台豁免第二道：同一应用（UID 相同）的其它进程也不终止 ——
-      fpn=$(fg_pkg)
-      if [ -n "$fpn" ]; then
-        f_u=$(stat -c %u "/data/data/$fpn" 2>/dev/null)
-        case "$f_u" in
-          ''|*[!0-9]*) ;;
-          *)
-            c_u=$(stat -c %u "/proc/$a_pid" 2>/dev/null)
-            if [ "$c_u" = "$f_u" ]; then
-              fg_record_once "$a_pid" "$a_comm" "$a_pct" "属于前台应用($fpn)"
-              return 0
-            fi
-            ;;
-        esac
+      # —— 前台豁免第二道：同属前台应用的其它进程也不终止 ——
+      if fg_uid_match "$(proc_uid "$a_pid")"; then
+        fg_record_once "$a_pid" "$a_comm" "$a_pct" "属于前台应用(uid=$(proc_uid "$a_pid"), top-app)"
+        return 0
       fi
       if kill_guard "$a_comm"; then
         kill -9 "$a_pid" 2>/dev/null
@@ -311,8 +329,10 @@ act(){
         return 0
       fi
       if [ "$DO_FREEZE" -eq 1 ]; then
+        a_st=$(proc_start "$a_pid")
         if freeze_pid "$a_pid"; then
-          echo "$a_pid $NOW" >> "$STATE/frozen.list"
+          # 记 pid + 启动时刻 + 冻结时刻：pid 会被复用，解冻前要靠启动时刻认人
+          echo "$a_pid $a_st $NOW" >> "$STATE/frozen.list"
           [ -f "$STATE/repeat.$a_pid" ] && extra=" 反复触发" || extra=""
           log "STOP pid=$a_pid comm=$a_comm cpu=${a_pct}% class=native 第二档：SIGSTOP 暂停(可逆)${extra}"
           echo 2
@@ -327,12 +347,19 @@ act(){
 
 # ---------------- 冻结超时复查 ----------------
 frozen_ttl(){
-  [ -f "$STATE/frozen.list" ] || return 0
+  [ -s "$STATE/frozen.list" ] || return 0
   : > "$STATE/frozen.list.new"
-  while read -r fp fe; do
-    fp=$(num "$fp"); fe=$(num "$fe")
+  while read -r fp fs fe; do
+    fp=$(num "$fp"); fs=$(num "$fs"); fe=$(num "$fe")
     [ "$fp" -le 1 ] && continue
     if ! kill -0 "$fp" 2>/dev/null; then continue; fi
+    # pid 复用：号还在、启动时刻对不上，说明当初那个进程早没了。
+    # 这时绝不能 CONT（会打到一个同号的新进程上），直接从表里划掉。
+    # 启动时刻为 0 是老格式/取不到，按"未知"处理，走正常超时解冻，不至于把进程永久挂着。
+    if [ "$fs" != "0" ] && [ "$(proc_start "$fp")" != "$fs" ]; then
+      log "UNFREEZE pid=$fp 原因=pid 已被复用(启动时刻不符)，不动手，直接出表"
+      continue
+    fi
     # 冻结时间落在未来（系统时钟回拨/时间同步）时按超时处理，避免永久暂停
     if [ "$fe" -gt $((NOW + 120)) ]; then
       if unfreeze_pid "$fp"; then
@@ -346,10 +373,15 @@ frozen_ttl(){
         touch "$STATE/repeat.$fp"
       fi
     else
-      echo "$fp $fe" >> "$STATE/frozen.list.new"
+      echo "$fp $fs $fe" >> "$STATE/frozen.list.new"
     fi
   done < "$STATE/frozen.list"
-  mv -f "$STATE/frozen.list.new" "$STATE/frozen.list"
+  # 表里没变化就不落盘：之前每轮无条件 mv 一次，白造一次 inode 轮换
+  if cmp -s "$STATE/frozen.list.new" "$STATE/frozen.list"; then
+    rm -f "$STATE/frozen.list.new"
+  else
+    mv -f "$STATE/frozen.list.new" "$STATE/frozen.list"
+  fi
 }
 
 # 清理已消失进程的采样基线：按存活判定，不受 pid 复用与时间阈值影响
@@ -438,7 +470,11 @@ scan(){
     if [ "$pct" -lt "$CPU_PCT" ]; then
       # 只是暂时回落不清档位，真正哑火(pct<10)才衰减回 0，避免每次重新从降权开始
       [ "$pct" -lt 10 ] && stage=0
-      echo "$ut $st 0 $stage $NOW" > "$sf"
+      # 基线一动没动（这轮没吃 CPU、档位仍是 0）就不重写：
+      # 之前每轮给 600+ 个 pid 各写一次，10 秒一轮，白造大量写放大
+      if [ "$du" -gt 0 ] || [ "$ds" -gt 0 ] || [ "$stage" -gt 0 ]; then
+        echo "$ut $st 0 $stage $NOW" > "$sf"
+      fi
       continue
     fi
 
@@ -461,9 +497,10 @@ scan(){
 
     if [ "$uid" -ge 10000 ]; then
       cls=app
-    elif [ "$uid" != "0" ]; then
-      cls=sys
     else
+      # 非 app 不再一刀切当"厂商常驻只记录"：uid 2000(shell)/1000(system) 下
+      # 跑的失控脚本原来会永远落进 sys，等于永不处置。这里按 exe 判：
+      # shell 解释器一律 native（降权→暂停，可逆），其余保持原来的系统/vendor 分类。
       if [ ! -e "/proc/$pid/exe" ]; then
         echo "$ut $st 0 $stage $NOW" > "$sf"
         continue

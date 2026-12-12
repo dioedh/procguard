@@ -2,7 +2,7 @@
 # ProcGuard supervisor（Magisk/KSU late_start service）
 # 职责：单实例守护监控进程、写心跳、响应停止标记。自身不做任何处置动作。
 
-MODDIR=${0%/*}
+PG_ROOT=${0%/*}
 DATA=/data/adb/procguard
 RUN=$DATA/run
 LOGD=$DATA/log
@@ -20,7 +20,7 @@ if [ "$1" = "--guard" ]; then
     case "$sp" in ''|*[!0-9]*) sp="" ;; esac
     if [ -z "$sp" ] || ! kill -0 "$sp" 2>/dev/null || ! grep -q procguard "/proc/$sp/cmdline" 2>/dev/null; then
       echo "$(date +%s) supervisor 失联，看门狗重新拉起" >> "$LOGD/supervisor.log"
-      setsid sh "$MODDIR/service.sh" >> "$LOGD/supervisor.out" 2>&1 &
+      setsid sh "$PG_ROOT/service.sh" >> "$LOGD/supervisor.out" 2>&1 &
       sleep 5
       continue
     fi
@@ -32,7 +32,7 @@ if [ "$1" = "--guard" ]; then
         echo "$(date +%s) supervisor 心跳滞留 $(( $(date +%s) - shb ))s(>60)，强制重拉" >> "$LOGD/supervisor.log"
         kill -9 "$sp" 2>/dev/null
         rm -f "$RUN/service.pid"
-        setsid sh "$MODDIR/service.sh" >> "$LOGD/supervisor.out" 2>&1 &
+        setsid sh "$PG_ROOT/service.sh" >> "$LOGD/supervisor.out" 2>&1 &
         sleep 5
       fi
     fi
@@ -74,6 +74,18 @@ fi
 echo $$ > "$RUN/service.pid"
 rm -f "$RUN/stopped"
 
+# 动态检测打点：写进模块目录 run/，供骨架 tools/verify.ps1 判断本阶段是否执行。
+# 缺失打点不影响模块运行，但装上去就测不出"跑没跑、卡在哪一步"。
+# 打点必须写在数据目录：模块目录升级时整体替换，写里面的等于每次升级丢一遍（骨架 suite 4）
+MARK=$RUN
+mkdir -p "$RUN" "$LOGD" 2>/dev/null
+echo "$(date +%s)" > "$MARK/svc.start" 2>/dev/null
+
+# monitor.out 是"当前这代 monitor 的 stderr"，不是历史档案：翻旧账没有意义，
+# 而只追加不截断会让上一次运行的报错永远留在尾部，verify.sh 只能靠文件时间猜新旧。
+# 新的 supervisor 起来时清一次，之后 monitor 的报错就都属于本次运行。
+: > "$LOGD/monitor.out" 2>/dev/null
+
 cap() {
   f=$1; max=$2
   [ -f "$f" ] || return 0
@@ -90,7 +102,7 @@ case "$cfg_int" in ''|*[!0-9]*) cfg_int=10 ;; esac
 HB_STALE=$((cfg_int * 3 + 20))
 
 GUARD=$RUN/guard.pid
-SELF="$MODDIR/service.sh"
+SELF="$PG_ROOT/service.sh"
 
 
 # 反向看门狗：supervisor 被 SIGKILL(OOM/清理器/手滑 pkill) 后 Magisk 不会再拉，
@@ -131,7 +143,7 @@ while true; do
   fi
   if [ "$need" -eq 1 ]; then
     rm -f "$RUN/mon.pid"
-    sh "$MODDIR/bin/procguard.sh" monitor >> "$LOGD/monitor.out" 2>&1 &
+    sh "$PG_ROOT/bin/procguard.sh" monitor >> "$LOGD/monitor.out" 2>&1 &
     echo "$(date +%s) respawn monitor" >> "$LOGD/supervisor.log"
   fi
 
@@ -148,3 +160,5 @@ case "$gp" in
   *) grep -q 'procguard/service.sh' "/proc/$gp/cmdline" 2>/dev/null && kill -9 "$gp" 2>/dev/null ;;
 esac
 rm -f "$GUARD"
+# 正常退出打点（收到 stopped 标记或循环被 break）
+echo "$(date +%s) 0" > "$MARK/svc.end" 2>/dev/null

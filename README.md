@@ -36,7 +36,7 @@ Magisk / KernelSU 模块：找出手机上**任何**把 CPU 长期占满的进�
 
 - 第一道：`oom_score_adj` 低于 `FG_EXEMPT_ADJ`（默认 300）一律放行，覆盖前台 0 / 可见 100 / 可感知 200。
 - 第二道：解析当前前台包名后，同 UID 的其它进程同样放行。
-- 前台包名走四级回退（`topResumedActivity` → `mResumedActivity` → `mCurrentFocus` → `mFocusedApp`），息屏时也不会解析成空；空结果缓存 60 秒。
+- 第二道不调 `dumpsys`、不解析包名：直接读 `/dev/cpuset/top-app/tasks` 里在跑的 tid，反查其 uid 与目标进程比对，零 fork、单轮不额外起进程；读不到该 cpuset 时这一道不生效，由第一道的 `oom_score_adj` 兜住。
 - 放行只记一条 `RECORD`，同一 pid 30 分钟限一条，不刷屏。
 
 **模块域豁免**：任何从 `/data/adb/modules/` 下跑起来的进程——别的模块的 `sleep`、`tr`、守护脚本——只记录、永不处置。避免一个模块把另一个模块的服务冻死。
@@ -90,7 +90,8 @@ Magisk 里点模块的「操作」按钮同样会执行 `pgctl.sh status` 并显
 - 反向守卫 `service.sh --guard` 独立于父进程，每 15 秒巡检 supervisor，失联或心跳超 60 秒即重新拉起；主控与守卫互相盯守。
 - 采样目录、运行目录被误删后自动重建，检测不会静默失效。
 - 冻结时间落在未来（时钟回拨）时按超时处理，立即解冻，不会永久暂停。
-- 日志按容量轮转；死进程的采样基线与限流文件按存活清理。
+- 安装落位固定：模块本体只写 `/data/adb/modules/procguard/`，运行数据只写 `/data/adb/procguard/`（`run/`、`log/`、`state/`、`run/samples/`），不碰 `/system`、`/sdcard`、`/data/local/tmp`。
+- 冻结表落盘为 `/data/adb/procguard/state/frozen.list`，一行三列 `pid 启动时刻 冻结时刻`；解冻前核对启动时刻，pid 已被复用就不动手，只写日志。冻结表里留档的 pid 全部真实存在，死 pid 不滞留。- 日志按容量轮转；死进程的采样基线与限流文件按存活清理。
 - 卸载时先 `SIGCONT` 恢复所有被暂停进程，再停进程、删数据目录。
 
 ## 实测数据（一台 ColorOS 设备）
@@ -102,13 +103,23 @@ Magisk 里点模块的「操作」按钮同样会执行 `pgctl.sh status` 并显
 
 ## 检测
 
-`tools/detect.ps1` 是随仓库提供的检测脚本（不进模块包），一次铺全静态、装机、运行态三层：
+`tools/` 下三个脚本随仓库提供，都不进模块包：
+
+```powershell
+.\tools\check.ps1 -Root .          # 打包前静态全量：包内结构、版本、验收项对账
+.\tools\verify.ps1 -Device <序列号> # 装机后运行态：安装、启用、执行、进程、功能、日志
+.\tools\deploy.ps1 -Zip dist\procguard-v*.zip -Activate -Device <序列号>   # 装机并热激活
+```
+
+`tools/detect.ps1` 是合并入口，一次铺全静态、装机、运行态三层：
 
 ```powershell
 .\tools\detect.ps1                # 一轮
 .\tools\detect.ps1 -Rounds 2      # 循环两轮
 .\tools\detect.ps1 -StaticOnly    # 只查本地与包，不碰设备
 ```
+
+模块自身还带 `verify.sh`（19 条验收项，`su -c sh /data/adb/modules/procguard/verify.sh`），`verify.ps1` 的功能段调的就是它。
 
 ## 已知限制
 
